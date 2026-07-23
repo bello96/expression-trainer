@@ -1,5 +1,6 @@
 node_modules/
 models/*.onnx
+models/*.tar.bz2
 models/sherpa-onnx-*/
 dist/
 .DS_Store

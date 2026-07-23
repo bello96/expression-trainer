@@ -14,6 +14,11 @@ class ExpressionTrainer {
     this.lastFeedbackText = '';
     this.lastReport = '';
 
+    // DOM 优化: 批量更新和滚动节流
+    this.pendingDOMUpdates = false;
+    this.lastScrollTime = 0;
+    this.SCROLL_THROTTLE = 100; // 滚动节流间隔(ms)
+
     this.initElements();
     this.bindEvents();
   }
@@ -76,6 +81,12 @@ class ExpressionTrainer {
   async startRecording() {
     const initResult = await window.api.initASR();
     if (!initResult.success) {
+      // 检查是否是模型缺失错误
+      if (initResult.code === 'model_files_missing' || initResult.code === 'model_dir_missing') {
+        this.showModelDownloadGuide(initResult);
+        return;
+      }
+      // 其他错误显示通用提示
       this.showError(`语音识别启动失败: ${initResult.error}`);
       return;
     }
@@ -83,19 +94,38 @@ class ExpressionTrainer {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       this.audioContext = new AudioContext({ sampleRate: 16000 });
+
+      // 加载 AudioWorklet 模块(替代废弃的 ScriptProcessorNode)
+      await this.audioContext.audioWorklet.addModule('audio-processor.js');
+
       const source = this.audioContext.createMediaStreamSource(stream);
-      this.audioProcessor = this.audioContext.createScriptProcessor(4096, 1, 1);
-      this.audioProcessor.onaudioprocess = async (e) => {
+      this.audioProcessor = new AudioWorkletNode(this.audioContext, 'asr-processor');
+
+      // 监听来自 AudioWorklet 的音频数据
+      this.audioProcessor.port.onmessage = async (event) => {
         if (!this.isRecording || this.isPaused) return;
-        const samples = e.inputBuffer.getChannelData(0);
-        const result = await window.api.feedAudio(samples);
-        if (result) this.handleASRResult(result);
+
+        if (event.data.type === 'audio-data') {
+          try {
+            const result = await window.api.feedAudio(event.data.samples);
+            // 处理新的统一响应格式
+            if (result && result.success && result.data) {
+              this.handleASRResult(result.data);
+            } else if (result && !result.success) {
+              console.error('[Feed Audio Error]', result.error);
+            }
+          } catch (error) {
+            console.error('[Feed Audio Exception]', error);
+          }
+        }
       };
+
       source.connect(this.audioProcessor);
       this.audioProcessor.connect(this.audioContext.destination);
       this.mediaStream = stream;
     } catch (err) {
       this.showError(`麦克风访问失败: ${err.message}`);
+      console.error('[音频初始化错误]', err);
       return;
     }
 
@@ -186,16 +216,22 @@ class ExpressionTrainer {
       const interim = this.subtitleContainer.querySelector('.interim-line');
       if (interim) interim.remove();
 
-      // 旧行变灰
-      this.subtitleContainer.querySelectorAll('.subtitle-line:not(.old)').forEach(el => {
-        el.classList.add('old');
-      });
+      // 批量添加 old 类(使用 requestAnimationFrame 避免阻塞)
+      const newLines = this.subtitleContainer.querySelectorAll('.subtitle-line:not(.old)');
+      if (newLines.length > 0) {
+        requestAnimationFrame(() => {
+          newLines.forEach(el => el.classList.add('old'));
+        });
+      }
 
       // 新行
       const line = document.createElement('div');
       line.className = 'subtitle-line';
       line.innerHTML = this.highlightText(currentText);
       this.subtitleContainer.appendChild(line);
+
+      // 节流滚动
+      this.throttledScroll();
     } else {
       let interim = this.subtitleContainer.querySelector('.interim-line');
       if (!interim) {
@@ -204,10 +240,34 @@ class ExpressionTrainer {
         this.subtitleContainer.appendChild(interim);
       }
       interim.textContent = currentText;
+
+      // interim 变化时也滚动,但频率更低
+      this.throttledScroll();
+    }
+  }
+
+  /**
+   * 节流滚动 - 避免频繁触发重排
+   */
+  throttledScroll() {
+    const now = Date.now();
+    if (now - this.lastScrollTime < this.SCROLL_THROTTLE) {
+      return; // 跳过过于频繁的滚动
     }
 
-    // 自动滚到底
-    this.subtitleScroll.scrollTop = this.subtitleScroll.scrollHeight;
+    this.lastScrollTime = now;
+
+    // 使用 requestAnimationFrame 平滑滚动
+    if (!this.pendingDOMUpdates) {
+      this.pendingDOMUpdates = true;
+      requestAnimationFrame(() => {
+        this.subtitleScroll.scrollTo({
+          top: this.subtitleScroll.scrollHeight,
+          behavior: 'smooth'
+        });
+        this.pendingDOMUpdates = false;
+      });
+    }
   }
 
   highlightText(text) {
@@ -226,12 +286,15 @@ class ExpressionTrainer {
   // ===== 分析 =====
 
   async analyzeCurrentSentence(text) {
-    const analysis = await window.api.analyzeText(text);
-    if (analysis) {
-      this.stats.fillers += analysis.fillers.length;
-      this.stats.hedges += analysis.hedges.length;
-      this.stats.vagueWords += analysis.vagueWords.length;
-      this.stats.totalWords += analysis.totalWords;
+    try {
+      const result = await window.api.analyzeText(text);
+      const analysis = result.success ? result.data : result;
+
+      if (analysis) {
+        this.stats.fillers += analysis.fillers.length;
+        this.stats.hedges += analysis.hedges.length;
+        this.stats.vagueWords += analysis.vagueWords.length;
+        this.stats.totalWords += analysis.totalWords;
       this.updateStatsDisplay();
       // 碰到笼统词 → 立刻在反馈栏弹出替换建议
       if (analysis.vagueWords && analysis.vagueWords.length > 0) {
@@ -251,6 +314,9 @@ class ExpressionTrainer {
         this.addFeedbackItem(`「${uniqueHedges.join('」「')}」→ 直接说`, 'hedge');
       }
     }
+    } catch (error) {
+      console.error('[分析文本错误]', error);
+    }
   }
 
   updateStatsDisplay() {
@@ -267,13 +333,20 @@ class ExpressionTrainer {
 
   async requestRealtimeFeedback() {
     this.lastFeedbackText = this.fullText;
-    const result = await window.api.getRealtimeFeedback(this.fullText);
-    if (result.success && result.feedback) {
-      const lines = result.feedback.split('\n').filter(l => l.trim());
-      lines.forEach(line => {
-        const type = this.classifyFeedback(line.trim());
-        this.addFeedbackItem(line.trim(), type);
-      });
+    try {
+      const result = await window.api.getRealtimeFeedback(this.fullText);
+      if (result.success && result.feedback) {
+        const lines = result.feedback.split('\n').filter(l => l.trim());
+        lines.forEach(line => {
+          const type = this.classifyFeedback(line.trim());
+          this.addFeedbackItem(line.trim(), type);
+        });
+      } else if (!result.success) {
+        this.addFeedbackItem(`AI 反馈失败: ${result.error}`, 'error');
+      }
+    } catch (error) {
+      console.error('[实时反馈错误]', error);
+      this.addFeedbackItem('AI 反馈请求失败，请检查网络和配置', 'error');
     }
   }
 
@@ -310,16 +383,21 @@ class ExpressionTrainer {
     this.reportBody.innerHTML = '<p style="text-align:center;color:#666;padding:40px;">正在生成报告...</p>';
     this.reportModal.classList.remove('hidden');
 
-    const result = await window.api.getFinalReport({
-      fullText: this.fullText,
-      stats: this.stats
-    });
+    try {
+      const result = await window.api.getFinalReport({
+        fullText: this.fullText,
+        stats: this.stats
+      });
 
-    if (result.success) {
-      this.lastReport = result.report;
-      this.renderReport(result.report);
-    } else {
-      this.reportBody.innerHTML = `<p style="color:#ff6b6b;">生成失败: ${result.error}</p>`;
+      if (result.success) {
+        this.lastReport = result.report;
+        this.renderReport(result.report);
+      } else {
+        this.reportBody.innerHTML = `<p style="color:#ff6b6b;">生成失败: ${result.error || '未知错误'}</p>`;
+      }
+    } catch (error) {
+      console.error('[生成报告错误]', error);
+      this.reportBody.innerHTML = `<p style="color:#ff6b6b;">生成失败: ${error.message}</p>`;
     }
   }
 
@@ -390,6 +468,40 @@ class ExpressionTrainer {
     line.style.color = '#ff6b6b';
     line.textContent = msg;
     this.subtitleContainer.appendChild(line);
+  }
+
+  showModelDownloadGuide(info) {
+    const message = `
+      <div style="padding: 40px 20px; text-align: center;">
+        <div style="font-size: 64px; margin-bottom: 20px;">📦</div>
+        <div style="font-size: 20px; margin-bottom: 16px; color: #fff; font-weight: 500;">需要下载语音识别模型</div>
+        <div style="font-size: 14px; color: #888; margin-bottom: 12px; line-height: 1.6;">
+          ${info.message}
+        </div>
+        ${info.missingFiles ? `
+          <div style="font-size: 13px; color: #666; margin-bottom: 24px;">
+            缺失: ${info.missingFiles.join(', ')}
+          </div>
+        ` : ''}
+        <button onclick="window.open('${info.downloadUrl}')"
+                style="background: linear-gradient(135deg, #E5007E 0%, #FF6B9D 100%);
+                       color: #fff; border: none; padding: 14px 32px;
+                       border-radius: 12px; cursor: pointer; font-size: 15px; font-weight: 500;
+                       box-shadow: 0 4px 12px rgba(229, 0, 126, 0.3);
+                       transition: all 0.2s;"
+                onmouseover="this.style.transform='translateY(-2px)'; this.style.boxShadow='0 6px 16px rgba(229, 0, 126, 0.4)';"
+                onmouseout="this.style.transform='translateY(0)'; this.style.boxShadow='0 4px 12px rgba(229, 0, 126, 0.3)';">
+          🚀 前往下载模型
+        </button>
+        <div style="font-size: 12px; color: #555; margin-top: 24px; line-height: 1.8;">
+          <div style="margin-bottom: 8px;">💡 <strong>下载说明</strong></div>
+          <div>1. 点击按钮打开 HuggingFace 镜像站</div>
+          <div>2. 下载三个文件放到 <code style="background: #1a1a1a; padding: 2px 6px; border-radius: 4px;">models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/</code></div>
+          <div>3. 重启应用即可使用</div>
+        </div>
+      </div>
+    `;
+    this.subtitleContainer.innerHTML = message;
   }
 
   // ===== 复制 & 保存原文 & 清空 =====
